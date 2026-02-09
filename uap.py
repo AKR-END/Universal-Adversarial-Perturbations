@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 import json
 import os
 import urllib.request
+import copy
 from torch.utils.data import DataLoader, Subset
 
 
@@ -330,17 +331,34 @@ def get_training_subset(train_dataset, subset_size=1000):
 # PART 2: CORE UAP ALGORITHM COMPONENTS
 # ============================================================================
 
-def find_minimal_perturbation(model, image, current_perturbation, max_iter=50):
+def zero_gradients(x):
+    """
+    Zero out gradients for a tensor.
+    
+    Args:
+        x: Tensor with potential gradients
+    """
+    if x.grad is not None:
+        x.grad.zero_()
+
+
+def find_minimal_perturbation(model, image, current_perturbation, max_iter=50, overshoot=0.02, num_classes=100):
     """
     Find minimal perturbation Δv_i that misclassifies (image + current_perturbation)
-    This is similar to DeepFool algorithm.
+    Full DeepFool algorithm implementation.
+    
+    This is the complete DeepFool algorithm that:
+    1. Computes gradients for multiple classes (top candidates)
+    2. Finds the exact distance to decision boundary
+    3. Uses overshoot to push past the boundary
     
     Algorithm:
     1. Start with image + current_perturbation
     2. While still correctly classified and iterations < max_iter:
-       a. Compute gradients w.r.t. input
-       b. Find direction to decision boundary
-       c. Add small step in that direction
+       a. Compute gradients for original class and top candidate classes
+       b. Find class with minimum distance to decision boundary
+       c. Compute exact step to reach boundary
+       d. Add step with overshoot
     3. Return the perturbation needed
     
     Args:
@@ -348,90 +366,101 @@ def find_minimal_perturbation(model, image, current_perturbation, max_iter=50):
         image: Original image (1, C, H, W)
         current_perturbation: Current universal perturbation (1, C, H, W)
         max_iter: Maximum iterations
+        overshoot: Overshoot parameter to push past decision boundary (default: 0.02)
+        num_classes: Number of classes (default: 100 for CIFAR-100)
     
     Returns:
         delta_v: Minimal perturbation to misclassify (image + current_perturbation)
     """
     device = image.device
     
-    # Set requires_grad for input
-    perturbed_image = (image + current_perturbation).clone().detach()
+    # Start with image + current_perturbation
+    perturbed_image = (image + current_perturbation).clone().detach().to(device)
     perturbed_image.requires_grad = True
     
-    # Get original prediction
+    # Get original prediction and sorted class indices
     with torch.no_grad():
         output = model(perturbed_image)
-        original_pred = output.argmax(dim=1)
+        output_np = output.data.cpu().numpy().flatten()
+        # Get sorted indices of predictions (descending order)
+        sorted_indices = output_np.argsort()[::-1]
+        original_label = sorted_indices[0]
     
-    # Iterative refinement loop
-    for iteration in range(max_iter):
-        # Forward pass
-        output = model(perturbed_image)
+    input_shape = perturbed_image.shape
+    pert_image = copy.deepcopy(perturbed_image)
+    
+    # Initialize perturbation accumulator
+    r_tot = np.zeros(input_shape, dtype=np.float32)
+    
+    loop_i = 0
+    x = perturbed_image.clone().detach()
+    x.requires_grad = True
+    
+    # Current prediction
+    k_i = original_label
+    
+    # Main DeepFool loop
+    while k_i == original_label and loop_i < max_iter:
+        pert = np.inf
+        w = np.zeros(input_shape, dtype=np.float32)
         
-        # Check if misclassified
-        current_pred = output.argmax(dim=1)
-        if current_pred != original_pred:
-            break
+        # Compute gradient for original class
+        output = model(x)
+        output[0, original_label].backward(retain_graph=True)
+        grad_orig = x.grad.data.cpu().numpy().copy()
+        zero_gradients(x)
         
-        # Compute gradients
-        loss = output[0, original_pred]
-        model.zero_grad()
-        if perturbed_image.grad is not None:
-            perturbed_image.grad.zero_()
-        loss.backward()
-        grad = perturbed_image.grad.data.clone()
+        # Check top candidate classes (optimization: check top 10 instead of all)
+        # This speeds up computation while maintaining accuracy
+        top_k = min(11, num_classes)  # Check top 10 candidates + original
+        candidates = sorted_indices[1:top_k]
         
-        # Compute step direction (towards decision boundary)
-        step = compute_step_direction(output, original_pred, grad)
+        for k in candidates:
+            zero_gradients(x)
+            output[0, k].backward(retain_graph=True)
+            cur_grad = x.grad.data.cpu().numpy().copy()
+            zero_gradients(x)
+            
+            # Compute difference in gradients
+            w_k = cur_grad - grad_orig
+            # Compute difference in logits
+            f_k = (output[0, k] - output[0, original_label]).data.cpu().numpy()
+            
+            # Compute distance to decision boundary
+            norm_w_k = np.linalg.norm(w_k.flatten()) + 1e-8
+            pert_k = abs(f_k) / norm_w_k
+            
+            # Keep the class with minimum distance
+            if pert_k < pert:
+                pert = pert_k
+                w = w_k
         
-        # Update perturbed_image
-        perturbed_image = perturbed_image + step
-        perturbed_image = perturbed_image.detach()
-        perturbed_image.requires_grad = True
+        # Compute step direction
+        norm_w = np.linalg.norm(w.flatten()) + 1e-8
+        r_i = (pert + 1e-4) * w / norm_w
+        
+        # Accumulate perturbation
+        r_tot = r_tot + r_i
+        
+        # Update perturbed image with overshoot
+        pert_image = image + current_perturbation + (1 + overshoot) * torch.from_numpy(r_tot).to(device)
+        pert_image = pert_image.detach()
+        pert_image.requires_grad = True
+        x = pert_image
+        
+        # Check new prediction
+        with torch.no_grad():
+            output = model(x)
+            output_np = output.data.cpu().numpy().flatten()
+            k_i = np.argmax(output_np)
+        
+        loop_i += 1
     
-    # Compute delta_v (difference from original)
-    delta_v = perturbed_image - image - current_perturbation
+    # Final perturbation with overshoot
+    r_tot = (1 + overshoot) * r_tot
+    delta_v = torch.from_numpy(r_tot).to(device)
     
-    return delta_v.detach()
-
-
-def compute_step_direction(output, original_pred, grad):
-    """
-    Compute step direction towards decision boundary (DeepFool algorithm)
-    - Find the class that would be predicted if we move in gradient direction
-    - Compute the minimal step needed to reach decision boundary
-    
-    Args:
-        output: Model output logits
-        original_pred: Original predicted class
-        grad: Gradient w.r.t. input
-    
-    Returns:
-        step: Step vector to add to input
-    """
-    # Find the class with highest logit (excluding original)
-    num_classes = output.shape[1]
-    output_copy = output.clone()
-    output_copy[0, original_pred] = -float('inf')  # Exclude original class
-    target_class = output_copy.argmax(dim=1)
-    
-    # Compute distance to decision boundary
-    # Distance = (f_target - f_original) / ||grad_target - grad_original||
-    f_original = output[0, original_pred]
-    f_target = output[0, target_class]
-    
-    # For simplicity, use gradient of original class
-    # In full DeepFool, we'd need gradient of target class too
-    # Simplified version: move in direction that decreases original class confidence
-    grad_norm = torch.norm(grad.view(-1), p=2)
-    if grad_norm < 1e-8:
-        return torch.zeros_like(grad)
-    
-    # Compute step size (simplified DeepFool)
-    step_size = (f_original - f_target + 1e-8) / (grad_norm + 1e-8)
-    step = -step_size * grad / (grad_norm + 1e-8)  # Negative gradient to decrease original class
-    
-    return step
+    return delta_v
 
 
 def project_to_norm_constraint(perturbation, norm_type='Linf', xi=0.1):
@@ -470,7 +499,7 @@ def project_to_norm_constraint(perturbation, norm_type='Linf', xi=0.1):
 
 
 def compute_uap(model, subset_loader, norm_type='Linf', xi=0.1, max_iterations=10,
-                print_every=10, compute_rate_every=50):
+                print_every=10, compute_rate_every=50, deepfool_overshoot=0.02, deepfool_max_iter=50):
     """
     Main UAP Algorithm - Iterative computation of universal perturbation
 
@@ -491,6 +520,8 @@ def compute_uap(model, subset_loader, norm_type='Linf', xi=0.1, max_iterations=1
         max_iterations: Maximum number of passes through dataset
         print_every: Print progress every N images
         compute_rate_every: Compute and print fooling rate every N images
+        deepfool_overshoot: Overshoot parameter for DeepFool (default: 0.02)
+        deepfool_max_iter: Maximum iterations for DeepFool (default: 50)
 
     Returns:
         universal_perturbation: Computed universal perturbation tensor
@@ -545,9 +576,12 @@ def compute_uap(model, subset_loader, norm_type='Linf', xi=0.1, max_iterations=1
                               f"Already fooled: {already_fooled}, Updated: {updated_count}")
                     continue
 
-            # Find minimal perturbation for this image
+            # Find minimal perturbation for this image using full DeepFool
             delta_v = find_minimal_perturbation(
-                model, images, universal_perturbation
+                model, images, universal_perturbation,
+                max_iter=deepfool_max_iter,
+                overshoot=deepfool_overshoot,
+                num_classes=100
             )
 
             # Update universal perturbation

@@ -23,6 +23,19 @@ from torch.utils.data import DataLoader, Subset
 # PART 1: SETUP & DATA PREPARATION
 # ============================================================================
 
+class NormalizedModel(nn.Module):
+    """Wrapper that applies normalization inside the model forward pass."""
+    def __init__(self, model, mean, std):
+        super().__init__()
+        self.model = model
+        self.register_buffer('mean', torch.tensor(mean).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor(std).view(1, 3, 1, 1))
+
+    def forward(self, x):
+        x = (x - self.mean) / self.std
+        return self.model(x)
+
+
 def load_cifar100_dataset(data_dir='./data'):
     """
     Load CIFAR-100 dataset
@@ -39,15 +52,12 @@ def load_cifar100_dataset(data_dir='./data'):
     # Create data directory if it doesn't exist
     os.makedirs(data_dir, exist_ok=True)
     
-    # Define transforms with CIFAR-100 normalization
-    mean, std = get_cifar100_mean_std()
+    # Only convert to tensor; normalization is handled inside the model
     transform_train = transforms.Compose([
         transforms.ToTensor(),
-        transforms.Normalize(mean=mean, std=std)
     ])
     transform_test = transforms.Compose([
         transforms.ToTensor(),
-        transforms.Normalize(mean=mean, std=std)
     ])
     
     # Load CIFAR-100 train dataset
@@ -204,11 +214,13 @@ def load_pretrained_model(model_name='resnet18', num_classes=100, pretrained_pat
     Returns:
         model: Pre-trained model in eval mode
     """
+    mean, std = get_cifar100_mean_std()
+
     # First, try to load from pytorch-cifar-models package via torch.hub
     if download_pretrained:
         model = try_load_from_pytorch_cifar_models(model_name, num_classes)
         if model is not None:
-            return model
+            return NormalizedModel(model, mean, std).to(next(model.parameters()).device)
 
     # Check if GPU is available
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -293,12 +305,11 @@ def load_pretrained_model(model_name='resnet18', num_classes=100, pretrained_pat
         print("  3. Download from: https://github.com/weiaicunzai/pytorch-cifar100")
         print("  4. Train the model yourself on CIFAR-100")
     
-    # Set to eval mode
+    # Wrap with normalization, set to eval mode, and move to device
+    model = NormalizedModel(model, mean, std)
     model.eval()
-    
-    # Move to device
     model = model.to(device)
-    
+
     return model
 
 
@@ -1239,23 +1250,14 @@ def visualize_perturbed_images(original_images, perturbed_images, labels,
         pred_original = model(original_images).argmax(dim=1)
         pred_perturbed = model(perturbed_images).argmax(dim=1)
     
-    # Denormalize for visualization
-    mean, std = get_cifar100_mean_std()
-    mean = torch.tensor(mean).view(3, 1, 1)
-    std = torch.tensor(std).view(3, 1, 1)
-    
     num_samples = min(num_samples, original_images.size(0))
     fig, axes = plt.subplots(num_samples, 3, figsize=(12, 4*num_samples))
-    
+
     for i in range(num_samples):
-        # Denormalize images
-        orig_img = original_images[i] * std.to(original_images.device) + mean.to(original_images.device)
-        pert_img = perturbed_images[i] * std.to(perturbed_images.device) + mean.to(perturbed_images.device)
+        # Images are already in [0, 1] range (no normalization in transforms)
+        orig_img = torch.clamp(original_images[i], 0, 1)
+        pert_img = torch.clamp(perturbed_images[i], 0, 1)
         diff = pert_img - orig_img
-        
-        # Clamp to [0, 1]
-        orig_img = torch.clamp(orig_img, 0, 1)
-        pert_img = torch.clamp(pert_img, 0, 1)
         diff = (diff - diff.min()) / (diff.max() - diff.min() + 1e-8)
         
         # Convert to numpy

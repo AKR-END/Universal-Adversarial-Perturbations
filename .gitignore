@@ -208,3 +208,11 @@ __marimo__/
 
 sn.py
 comparison.md
+
+# Local files
+.DS_Store
+.env.*
+!.env.example
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
